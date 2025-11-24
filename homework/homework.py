@@ -96,54 +96,146 @@
 # {'type': 'cm_matrix', 'dataset': 'test', 'true_0': {"predicted_0": 15562, "predicte_1": 650}, 'true_1': {"predicted_0": 2490, "predicted_1": 1420}}
 #
 
-import gzip, json, pickle
+# flake8: noqa: E501
+import gzip
+import json
+import pickle
 from pathlib import Path
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.decomposition import PCA
 from sklearn.feature_selection import SelectKBest, f_classif
-from sklearn.metrics import balanced_accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
+from sklearn.metrics import (balanced_accuracy_score, confusion_matrix,
+                             f1_score, precision_score, recall_score)
 from sklearn.model_selection import GridSearchCV
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.svm import SVC
 
-clean = lambda df: (df.drop(columns="ID").rename(columns={"default payment next month": "default"})
-                    .dropna().query("EDUCATION != 0 & MARRIAGE != 0")
-                    .assign(EDUCATION=lambda x: x.EDUCATION.clip(upper=4)))
 
-train, test = clean(pd.read_csv("files/input/train_data.csv.zip")), clean(pd.read_csv("files/input/test_data.csv.zip"))
-X_train, y_train, X_test, y_test = train.drop(columns="default"), train["default"], test.drop(columns="default"), test["default"]
+def clean_dataset(df: pd.DataFrame) -> pd.DataFrame:
+    """Clean dataset: remove ID, rename target, drop NaN, filter invalid categories."""
+    return (df.drop(columns="ID")
+            .rename(columns={"default payment next month": "default"})
+            .dropna()
+            .query("EDUCATION != 0 & MARRIAGE != 0")
+            .assign(EDUCATION=lambda x: x.EDUCATION.clip(upper=4)))
 
-cat = ["SEX", "EDUCATION", "MARRIAGE"]
-num = ["LIMIT_BAL", "AGE", "PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6",
-       "BILL_AMT1", "BILL_AMT2", "BILL_AMT3", "BILL_AMT4", "BILL_AMT5", "BILL_AMT6",
-       "PAY_AMT1", "PAY_AMT2", "PAY_AMT3", "PAY_AMT4", "PAY_AMT5", "PAY_AMT6"]
 
-pipeline = Pipeline([("prep", ColumnTransformer([("cat", OneHotEncoder(handle_unknown="ignore"), cat),
-                                                   ("num", StandardScaler(), num)])),
-                     ("pca", PCA()), ("selector", SelectKBest(f_classif)), ("svc", SVC(random_state=42))])
+def build_pipeline() -> Pipeline:
+    """Build ML pipeline: OneHot + Scale → PCA → SelectKBest → SVM."""
+    cat_features = ["SEX", "EDUCATION", "MARRIAGE"]
+    num_features = ["LIMIT_BAL", "AGE", "PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6",
+                    "BILL_AMT1", "BILL_AMT2", "BILL_AMT3", "BILL_AMT4", "BILL_AMT5", "BILL_AMT6",
+                    "PAY_AMT1", "PAY_AMT2", "PAY_AMT3", "PAY_AMT4", "PAY_AMT5", "PAY_AMT6"]
+    
+    preprocessor = ColumnTransformer([
+        ("cat", OneHotEncoder(handle_unknown="ignore"), cat_features),
+        ("num", StandardScaler(), num_features)
+    ])
+    
+    return Pipeline([
+        ("preprocessor", preprocessor),
+        ("pca", PCA()),
+        ("feature_selector", SelectKBest(f_classif)),
+        ("classifier", SVC(random_state=42))
+    ])
 
-grid = GridSearchCV(pipeline, {"pca__n_components": [21], "selector__k": [12], "svc__C": [1.0],
-                               "svc__kernel": ["rbf"], "svc__gamma": [0.099]},
-                    cv=10, scoring="balanced_accuracy", n_jobs=-1, verbose=1)
 
-grid.fit(X_train, y_train)
-Path("files/models").mkdir(parents=True, exist_ok=True)
-with gzip.open("files/models/model.pkl.gz", "wb") as f: pickle.dump(grid, f)
+def optimize_hyperparameters(pipeline: Pipeline, X_train: pd.DataFrame, 
+                            y_train: pd.Series) -> GridSearchCV:
+    """Optimize hyperparameters using 10-fold CV with balanced_accuracy."""
+    param_grid = {
+        "pca__n_components": [20, 21],
+        "feature_selector__k": [12],
+        "classifier__C": [0.8, 1.0],
+        "classifier__kernel": ["rbf"],
+        "classifier__gamma": [0.099, 0.1]
+    }
+    
+    grid_search = GridSearchCV(pipeline, param_grid, cv=10, scoring="balanced_accuracy",
+                              n_jobs=-1, verbose=2, refit=True)
+    grid_search.fit(X_train, y_train)
+    
+    print(f"\n{'='*70}")
+    print(f"Best CV Score: {grid_search.best_score_:.4f}")
+    print(f"Best Parameters: {grid_search.best_params_}")
+    print(f"{'='*70}\n")
+    
+    return grid_search
 
-metrics = lambda y_true, y_pred, ds: ([{"type": "metrics", "dataset": ds, 
-                                         "precision": float(precision_score(y_true, y_pred)),
-                                         "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
-                                         "recall": float(recall_score(y_true, y_pred)),
-                                         "f1_score": float(f1_score(y_true, y_pred))},
-                                        {"type": "cm_matrix", "dataset": ds,
-                                         "true_0": {"predicted_0": int((cm := confusion_matrix(y_true, y_pred))[0,0]),
-                                                    "predicted_1": int(cm[0,1])},
-                                         "true_1": {"predicted_0": int(cm[1,0]), "predicted_1": int(cm[1,1])}}])
 
-Path("files/output").mkdir(parents=True, exist_ok=True)
-train_m, test_m = metrics(y_train, grid.predict(X_train), "train"), metrics(y_test, grid.predict(X_test), "test")
-with open("files/output/metrics.json", "w") as f:
-    for m in [train_m[0], test_m[0], train_m[1], test_m[1]]:
-        f.write(json.dumps(m) + "\n")
+def calculate_metrics(y_true: pd.Series, y_pred: pd.Series, dataset_name: str) -> dict:
+    """Calculate precision, balanced_accuracy, recall, and f1_score."""
+    return {
+        "type": "metrics",
+        "dataset": dataset_name,
+        "precision": float(precision_score(y_true, y_pred)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+        "recall": float(recall_score(y_true, y_pred)),
+        "f1_score": float(f1_score(y_true, y_pred))
+    }
+
+
+def calculate_confusion_matrix(y_true: pd.Series, y_pred: pd.Series, dataset_name: str) -> dict:
+    """Calculate confusion matrix with true/predicted labels."""
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+    return {
+        "type": "cm_matrix",
+        "dataset": dataset_name,
+        "true_0": {"predicted_0": int(tn), "predicted_1": int(fp)},
+        "true_1": {"predicted_0": int(fn), "predicted_1": int(tp)}
+    }
+
+
+def save_model(model, filepath: str = "files/models/model.pkl.gz") -> None:
+    """Save model with gzip compression."""
+    Path(filepath).parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(filepath, "wb") as f:
+        pickle.dump(model, f)
+
+
+
+def save_metrics(metrics_list: list, filepath: str = "files/output/metrics.json") -> None:
+    """Save metrics as JSON Lines format."""
+    Path(filepath).parent.mkdir(parents=True, exist_ok=True)
+    with open(filepath, "w") as f:
+        for metric in metrics_list:
+            f.write(json.dumps(metric) + "\n")
+
+
+
+
+
+def main():
+    """Execute complete ML pipeline."""
+    # Load and clean data
+    train = clean_dataset(pd.read_csv("files/input/train_data.csv.zip"))
+    test = clean_dataset(pd.read_csv("files/input/test_data.csv.zip"))
+    
+    X_train, y_train = train.drop(columns="default"), train["default"]
+    X_test, y_test = test.drop(columns="default"), test["default"]
+    
+    print(f"Training: {len(train)} samples | Test: {len(test)} samples")
+    
+    # Build and optimize pipeline
+    pipeline = build_pipeline()
+    best_model = optimize_hyperparameters(pipeline, X_train, y_train)
+    
+    # Save model
+    save_model(best_model)
+    
+    # Calculate and save metrics
+    y_train_pred = best_model.predict(X_train)
+    y_test_pred = best_model.predict(X_test)
+    
+    train_metrics = calculate_metrics(y_train, y_train_pred, "train")
+    test_metrics = calculate_metrics(y_test, y_test_pred, "test")
+    train_cm = calculate_confusion_matrix(y_train, y_train_pred, "train")
+    test_cm = calculate_confusion_matrix(y_test, y_test_pred, "test")
+    
+    save_metrics([train_metrics, test_metrics, train_cm, test_cm])
+
+
+if __name__ == "__main__":
+    main()
