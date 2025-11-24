@@ -95,3 +95,55 @@
 # {'type': 'cm_matrix', 'dataset': 'train', 'true_0': {"predicted_0": 15562, "predicte_1": 666}, 'true_1': {"predicted_0": 3333, "predicted_1": 1444}}
 # {'type': 'cm_matrix', 'dataset': 'test', 'true_0': {"predicted_0": 15562, "predicte_1": 650}, 'true_1': {"predicted_0": 2490, "predicted_1": 1420}}
 #
+
+import gzip, json, pickle
+from pathlib import Path
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.decomposition import PCA
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.metrics import balanced_accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
+from sklearn.model_selection import GridSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.svm import SVC
+
+clean = lambda df: (df.drop(columns="ID").rename(columns={"default payment next month": "default"})
+                    .dropna().query("EDUCATION != 0 & MARRIAGE != 0")
+                    .assign(EDUCATION=lambda x: x.EDUCATION.clip(upper=4)))
+
+train, test = clean(pd.read_csv("files/input/train_data.csv.zip")), clean(pd.read_csv("files/input/test_data.csv.zip"))
+X_train, y_train, X_test, y_test = train.drop(columns="default"), train["default"], test.drop(columns="default"), test["default"]
+
+cat = ["SEX", "EDUCATION", "MARRIAGE"]
+num = ["LIMIT_BAL", "AGE", "PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6",
+       "BILL_AMT1", "BILL_AMT2", "BILL_AMT3", "BILL_AMT4", "BILL_AMT5", "BILL_AMT6",
+       "PAY_AMT1", "PAY_AMT2", "PAY_AMT3", "PAY_AMT4", "PAY_AMT5", "PAY_AMT6"]
+
+pipeline = Pipeline([("prep", ColumnTransformer([("cat", OneHotEncoder(handle_unknown="ignore"), cat),
+                                                   ("num", StandardScaler(), num)])),
+                     ("pca", PCA()), ("selector", SelectKBest(f_classif)), ("svc", SVC(random_state=42))])
+
+grid = GridSearchCV(pipeline, {"pca__n_components": [21], "selector__k": [12], "svc__C": [1.0],
+                               "svc__kernel": ["rbf"], "svc__gamma": [0.099]},
+                    cv=10, scoring="balanced_accuracy", n_jobs=-1, verbose=1)
+
+grid.fit(X_train, y_train)
+Path("files/models").mkdir(parents=True, exist_ok=True)
+with gzip.open("files/models/model.pkl.gz", "wb") as f: pickle.dump(grid, f)
+
+metrics = lambda y_true, y_pred, ds: ([{"type": "metrics", "dataset": ds, 
+                                         "precision": float(precision_score(y_true, y_pred)),
+                                         "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+                                         "recall": float(recall_score(y_true, y_pred)),
+                                         "f1_score": float(f1_score(y_true, y_pred))},
+                                        {"type": "cm_matrix", "dataset": ds,
+                                         "true_0": {"predicted_0": int((cm := confusion_matrix(y_true, y_pred))[0,0]),
+                                                    "predicted_1": int(cm[0,1])},
+                                         "true_1": {"predicted_0": int(cm[1,0]), "predicted_1": int(cm[1,1])}}])
+
+Path("files/output").mkdir(parents=True, exist_ok=True)
+train_m, test_m = metrics(y_train, grid.predict(X_train), "train"), metrics(y_test, grid.predict(X_test), "test")
+with open("files/output/metrics.json", "w") as f:
+    for m in [train_m[0], test_m[0], train_m[1], test_m[1]]:
+        f.write(json.dumps(m) + "\n")
